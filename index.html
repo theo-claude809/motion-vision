@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<title>video dump</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --bg:    #0a0a0c;
+  --card:  #131317;
+  --bord:  #1f1f27;
+  --green: #4ade80;
+  --red:   #ef4444;
+  --text:  #c0c0cc;
+  --mute:  #40404c;
+  --mono:  'SF Mono','Fira Code','Cascadia Code',ui-monospace,monospace;
+}
+html { height:100%; }
+body { min-height:100%; overflow-y:auto; background:var(--bg); color:var(--text); font-family:var(--mono); display:flex; flex-direction:column; align-items:center; padding:52px 20px 56px; }
+.eye { font-size:10px; letter-spacing:5px; text-transform:uppercase; color:var(--mute); margin-bottom:44px; }
+
+#motion, #scene {
+  margin-top:14px; padding:10px 22px; border-radius:20px;
+  border:1.5px solid var(--bord); background:var(--card); color:var(--mute);
+  display:flex; align-items:center; gap:8px;
+  cursor:pointer; user-select:none;
+  -webkit-tap-highlight-color:transparent; touch-action:manipulation;
+  font-family:var(--mono); font-size:12px; letter-spacing:.4px;
+  transition:border-color .15s, background .15s, transform .08s;
+}
+#motion:active, #scene:active { transform:scale(.96); }
+#motion.busy, #scene.busy     { cursor:default; opacity:.55; }
+#motion.proc, #scene.proc     { border-color:var(--green); background:#0b110d; }
+#motion-icon, #scene-icon     { font-size:16px; line-height:1; pointer-events:none; }
+#motion-status, #scene-status { margin-top:10px; font-size:11px; color:var(--mute); letter-spacing:.4px; min-height:14px; text-align:center; }
+
+#result    { display:none; width:100%; max-width:380px; border:1px solid var(--bord); border-radius:10px; overflow:hidden; margin-top:32px; }
+#result-pre { padding:18px 18px 14px; font-size:12.5px; line-height:1.85; color:#7a7a90; overflow-x:auto; white-space:pre; }
+.k { color:#6888b0; } .s { color:#68b09a; } .n { color:#b0a068; } .p { color:var(--mute); }
+#result-btns { display:flex; border-top:1px solid var(--bord); }
+.cbtn {
+  flex:1; padding:13px 0; background:transparent; border:none;
+  border-right:1px solid var(--bord); color:var(--mute);
+  font-size:11.5px; font-family:var(--mono); letter-spacing:1px; text-transform:uppercase;
+  cursor:pointer; -webkit-tap-highlight-color:transparent; touch-action:manipulation;
+  transition:color .1s, background .1s;
+}
+.cbtn:last-child { border-right:none; }
+.cbtn:active { background:#1a1a20; color:var(--text); }
+.cbtn.ok { color:var(--green); }
+</style>
+</head>
+<body>
+<p class="eye">video dump</p>
+
+<!-- Hidden capture rig. playsinline+muted are required or iOS forces
+     native fullscreen video and blocks in-page frame reads. -->
+<video id="cam" playsinline webkit-playsinline muted autoplay style="display:none"></video>
+<canvas id="stage" style="display:none"></canvas>
+
+<div id="motion">
+  <span id="motion-icon">🌀</span><span id="motion-lbl">motion</span>
+</div>
+<div id="motion-status"></div>
+
+<div id="scene">
+  <span id="scene-icon">🖼️</span><span id="scene-lbl">scene (mobilenet)</span>
+</div>
+<div id="scene-status"></div>
+
+<div id="result">
+  <pre id="result-pre"></pre>
+  <div id="result-btns">
+    <button class="cbtn" id="btn-json">json</button>
+    <button class="cbtn" id="btn-short">short</button>
+    <button class="cbtn" id="btn-claude">claude</button>
+  </div>
+</div>
+
+<script type="module">
+// ── DOM ──────────────────────────────────────────────────────────────────
+const resultEl = document.getElementById('result');
+const resPre   = document.getElementById('result-pre');
+const btnJson   = document.getElementById('btn-json');
+const btnShort  = document.getElementById('btn-short');
+const btnClaude = document.getElementById('btn-claude');
+const camEl    = document.getElementById('cam');
+const stageEl  = document.getElementById('stage');
+
+// Name of the iOS Shortcut this launches — mirrors the "Audio dump Claude"
+// pattern from the audio page. Point this at a real Shortcut (new or reused)
+// before wiring up the claude button for real; it's untested here.
+const CLAUDE_SHORTCUT_NAME = 'Video dump Claude';
+
+let lastOut = null;
+
+const hhmm = () => {
+  const d = new Date();
+  return d.getHours().toString().padStart(2,'0') + ':' + d.getMinutes().toString().padStart(2,'0');
+};
+
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src; s.onload = resolve; s.onerror = () => reject(new Error('failed to load ' + src));
+    document.head.appendChild(s);
+  });
+}
+
+// ── Capture ──────────────────────────────────────────────────────────────
+// Grabs the rear camera and samples still frames off it at a fixed interval,
+// the video-equivalent of recordAudio() on the audio page. Returns an array
+// of ImageData, all FRAME_SIZE x FRAME_SIZE RGBA.
+const FRAME_SIZE = 224; // matches MobileNet's expected input; motion tap downsamples further internally
+
+async function recordVideo(durationMs, frameIntervalMs, labelEl = null) {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: { ideal: 'environment' }, width: { ideal: 480 }, height: { ideal: 480 } },
+    audio: false
+  });
+
+  camEl.srcObject = stream;
+  await camEl.play();
+  if (!camEl.videoWidth) {
+    await new Promise(r => { camEl.onloadedmetadata = r; });
+  }
+
+  stageEl.width = FRAME_SIZE; stageEl.height = FRAME_SIZE;
+  const ctx = stageEl.getContext('2d', { willReadFrequently: true });
+
+  const frames = [];
+  const end = Date.now() + durationMs;
+  while (Date.now() < end) {
+    ctx.drawImage(camEl, 0, 0, FRAME_SIZE, FRAME_SIZE);
+    frames.push(ctx.getImageData(0, 0, FRAME_SIZE, FRAME_SIZE));
+    if (labelEl) labelEl.textContent = Math.max(0, (end - Date.now()) / 1000).toFixed(1) + 's';
+    await new Promise(r => setTimeout(r, frameIntervalMs));
+  }
+
+  stream.getTracks().forEach(t => t.stop());
+  camEl.srcObject = null;
+  return frames;
+}
+
+// ── Result rendering (shared by motion + scene results) ─────────────────
+const enc = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+function renderResult(kind, key, ranked) {
+  const ts = hhmm();
+  lastOut = { ts, ranked, kind, key };
+  const lines = [
+    '<span class="p">{</span>',
+    `  <span class="k">"ts"</span><span class="p">:</span> <span class="s">"${ts}"</span><span class="p">,</span>`,
+    `  <span class="k">"${key}"</span><span class="p">: [</span>`,
+    ...ranked.map((d,i) => {
+      const comma = i < ranked.length - 1 ? '<span class="p">,</span>' : '';
+      return `    <span class="p">{</span> <span class="k">"label"</span><span class="p">:</span> <span class="s">"${enc(d.label)}"</span><span class="p">,</span> <span class="k">"conf"</span><span class="p">:</span> <span class="n">${Math.round(d.score * 100)}</span> <span class="p">}</span>${comma}`;
+    }),
+    '  <span class="p">]</span>',
+    '<span class="p">}</span>'
+  ];
+  resPre.innerHTML = lines.join('\n');
+  resultEl.style.display = 'block';
+}
+
+const KIND_ICON = { motion: '🌀', scene: '🖼️' };
+
+// ── Copy ─────────────────────────────────────────────────────────────────
+function doCopy(text, btn, label) {
+  navigator.clipboard.writeText(text)
+    .then(() => { btn.textContent = '✓ copied'; btn.classList.add('ok'); setTimeout(() => { btn.textContent = label; btn.classList.remove('ok'); }, 1600); })
+    .catch(console.error);
+}
+function copyJSON() {
+  if (!lastOut) return;
+  const obj = { ts: lastOut.ts, [lastOut.key]: lastOut.ranked.map(d => ({ label: d.label, conf: Math.round(d.score * 100) })) };
+  doCopy(JSON.stringify(obj, null, 2), btnJson, 'json');
+}
+function copyShort() {
+  if (!lastOut) return;
+  const icon = KIND_ICON[lastOut.kind] || '🎥';
+  const body = lastOut.ranked.length
+    ? lastOut.ranked.map(d => `${d.label} (${Math.round(d.score * 100)}%)`).join(' · ')
+    : 'no confident signal';
+  doCopy(`${icon} ${lastOut.ts} | ${body}`, btnShort, 'short');
+}
+
+// Same handoff pattern as the audio page: copy short-form summary, then
+// nudge into a named Shortcut which appends GPS/context and opens Claude.
+// Untested here — point CLAUDE_SHORTCUT_NAME at a real Shortcut first.
+function sendToClaude() {
+  if (!lastOut) return;
+  const icon = KIND_ICON[lastOut.kind] || '🎥';
+  const body = lastOut.ranked.length
+    ? lastOut.ranked.map(d => `${d.label} (${Math.round(d.score * 100)}%)`).join(' · ')
+    : 'no confident signal';
+  const text = `${icon} ${lastOut.ts} | ${body}`;
+
+  navigator.clipboard.writeText(text)
+    .then(() => {
+      btnClaude.textContent = '→ claude'; btnClaude.classList.add('ok');
+      setTimeout(() => {
+        window.location.href = 'shortcuts://run-shortcut?name=' + encodeURIComponent(CLAUDE_SHORTCUT_NAME);
+        setTimeout(() => { btnClaude.textContent = 'claude'; btnClaude.classList.remove('ok'); }, 1200);
+      }, 150);
+    })
+    .catch(console.error);
+}
+
+// ── Motion tap (frame-diff, no model) ────────────────────────────────────
+// There's no equivalent here to YAMNet's clean tfjs export — the official
+// MoViNet checkpoints on TFHub are Python SavedModels (hub.KerasLayer), not
+// a ready tfjs_graph_model the way YAMNet's "tfjs-model/yamnet/tfjs/1" is.
+// People who convert it themselves report a bumpy time (see tensorflow/tfjs
+// issue #7738). Rather than ship something that might just fail to load on
+// first tap, this starts with a dependency-free motion signal: bucket the
+// frame into a grid, sum per-cell pixel diff across consecutive frames, and
+// rank cells by how much changed. This is exactly the "did it notice the
+// bird" test — a small fast-moving thing against a static background should
+// light up one or two cells while the rest stay quiet.
+const MOTION_MS        = 4000;
+const MOTION_FRAME_MS  = 150;  // ~27 frames over 4s
+const MOTION_GRID      = 4;    // 4x4 = 16 cells
+const MOTION_STRIDE    = 2;    // sample every 2nd pixel per cell, for speed
+const MOTION_MIN_SCORE = 0.05; // untested against real footage — tune after real taps
+const MOTION_TOP_N     = 4;
+
+const motionBtn    = document.getElementById('motion');
+const motionIcon   = document.getElementById('motion-icon');
+const motionLbl    = document.getElementById('motion-lbl');
+const motionStatus = document.getElementById('motion-status');
+const setMotionStatus = s => { motionStatus.textContent = s; };
+let motionBusy = false;
+
+const GRID_ROWS = ['top', 'upper-mid', 'lower-mid', 'bottom'];
+const GRID_COLS = ['left', 'center-left', 'center-right', 'right'];
+function gridLabels() {
+  const out = [];
+  for (let gy = 0; gy < MOTION_GRID; gy++) {
+    for (let gx = 0; gx < MOTION_GRID; gx++) {
+      out.push(`${GRID_ROWS[gy]} ${GRID_COLS[gx]}`);
+    }
+  }
+  return out;
+}
+
+function motionGridScores(frames) {
+  if (frames.length < 2) return [];
+  const cell = FRAME_SIZE / MOTION_GRID;
+  const totals = new Float32Array(MOTION_GRID * MOTION_GRID);
+  let pairs = 0;
+
+  for (let f = 1; f < frames.length; f++) {
+    const a = frames[f - 1].data, b = frames[f].data;
+    for (let gy = 0; gy < MOTION_GRID; gy++) {
+      const y0 = Math.floor(gy * cell), y1 = Math.floor((gy + 1) * cell);
+      for (let gx = 0; gx < MOTION_GRID; gx++) {
+        const x0 = Math.floor(gx * cell), x1 = Math.floor((gx + 1) * cell);
+        let sum = 0, n = 0;
+        for (let y = y0; y < y1; y += MOTION_STRIDE) {
+          for (let x = x0; x < x1; x += MOTION_STRIDE) {
+            const i = (y * FRAME_SIZE + x) * 4;
+            sum += Math.abs(a[i] - b[i]) + Math.abs(a[i+1] - b[i+1]) + Math.abs(a[i+2] - b[i+2]);
+            n++;
+          }
+        }
+        totals[gy * MOTION_GRID + gx] += n ? sum / n : 0;
+      }
+    }
+    pairs++;
+  }
+
+  const labels = gridLabels();
+  const ranked = [];
+  for (let i = 0; i < totals.length; i++) {
+    // Rough normalization: max possible per-pixel diff is 255*3 (r+g+b).
+    // The *6 scale factor is a guess to get typical outdoor motion registering
+    // in a useful 0-1 range — this is the first thing to recalibrate once
+    // you've got real clips to compare against.
+    const score = Math.min(1, (totals[i] / pairs) / (255 * 3) * 6);
+    if (score >= MOTION_MIN_SCORE) ranked.push({ label: labels[i], score });
+  }
+  ranked.sort((a, b) => b.score - a.score);
+  return ranked.slice(0, MOTION_TOP_N);
+}
+
+async function handleMotionTap() {
+  if (motionBusy) return;
+  motionBusy = true;
+  motionBtn.classList.add('busy');
+  resultEl.style.display = 'none';
+
+  try {
+    motionBtn.classList.add('proc');
+    motionIcon.textContent = '⏺'; motionLbl.textContent = 'watching…';
+    setMotionStatus(`sampling ${MOTION_MS/1000}s @ ${Math.round(1000/MOTION_FRAME_MS)}fps…`);
+
+    const frames = await recordVideo(MOTION_MS, MOTION_FRAME_MS, motionLbl);
+    motionIcon.textContent = '⚙️'; motionLbl.textContent = 'scoring…';
+    setMotionStatus('computing frame diffs…');
+
+    const ranked = motionGridScores(frames);
+    if (ranked.length) {
+      renderResult('motion', 'motion', ranked);
+      setMotionStatus('done');
+    } else {
+      setMotionStatus('no motion above threshold');
+    }
+  } catch (e) {
+    setMotionStatus('error — ' + e.message);
+    console.error(e);
+  }
+
+  motionBtn.classList.remove('busy', 'proc');
+  motionIcon.textContent = '🌀'; motionLbl.textContent = 'motion';
+  motionBusy = false;
+}
+
+// ── Scene tap (MobileNet, per-frame classification pooled across clip) ──
+// Unlike MoViNet, MobileNet has an official, reliable tfjs distribution
+// (@tensorflow-models/mobilenet), so this is the "actually works today" half
+// of the pair — it tells you what's broadly in frame, pooled over the clip,
+// but has no sense of motion/action at all (a still photo would score the
+// same as a moving scene). That's the gap the motion tap above is for.
+const SCENE_MS        = 4000;
+const SCENE_FRAME_MS  = 500;  // 8 frames over 4s — plenty for a scene-level label, keeps inference count low
+const SCENE_MIN_CONF  = 0.15; // untested against real footage — tune after real taps
+const SCENE_TOP_N     = 5;
+
+const sceneBtn    = document.getElementById('scene');
+const sceneIcon   = document.getElementById('scene-icon');
+const sceneLbl    = document.getElementById('scene-lbl');
+const sceneStatus = document.getElementById('scene-status');
+const setSceneStatus = s => { sceneStatus.textContent = s; };
+let sceneBusy  = false;
+let sceneReady = false;
+let sceneModel = null;
+
+async function ensureSceneModel() {
+  if (sceneReady) return;
+  setSceneStatus('loading tensorflow.js…');
+  if (!window.tf) {
+    await loadScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4/dist/tf.min.js');
+  }
+  const tf = window.tf;
+  if (!tf.getBackend()) { await tf.setBackend('webgl'); }
+  await tf.ready();
+
+  setSceneStatus('downloading mobilenet (~16MB, first time only)…');
+  await loadScript('https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js');
+  sceneModel = await window.mobilenet.load({ version: 2, alpha: 1.0 });
+
+  sceneReady = true;
+  setSceneStatus('');
+}
+
+async function classifyScene(frames) {
+  const scratch = document.createElement('canvas');
+  scratch.width = FRAME_SIZE; scratch.height = FRAME_SIZE;
+  const sctx = scratch.getContext('2d');
+
+  // Peak-pool across frames, same rationale as the audio page's yamnet-max:
+  // a label only needs to be confident in one frame of the clip to surface.
+  const best = new Map();
+  for (const imgData of frames) {
+    sctx.putImageData(imgData, 0, 0);
+    const preds = await sceneModel.classify(scratch, 3);
+    for (const p of preds) {
+      const prev = best.get(p.className) || 0;
+      if (p.probability > prev) best.set(p.className, p.probability);
+    }
+  }
+
+  return [...best.entries()]
+    .map(([label, score]) => ({ label, score }))
+    .filter(d => d.score >= SCENE_MIN_CONF)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, SCENE_TOP_N);
+}
+
+async function handleSceneTap() {
+  if (sceneBusy) return;
+  sceneBusy = true;
+  sceneBtn.classList.add('busy');
+  resultEl.style.display = 'none';
+
+  try {
+    await ensureSceneModel();
+    sceneBtn.classList.add('proc');
+    sceneIcon.textContent = '⏺'; sceneLbl.textContent = 'watching…';
+    setSceneStatus(`sampling ${SCENE_MS/1000}s…`);
+
+    const frames = await recordVideo(SCENE_MS, SCENE_FRAME_MS, sceneLbl);
+    sceneIcon.textContent = '⚙️'; sceneLbl.textContent = 'identifying…';
+    setSceneStatus('running inference…');
+
+    const ranked = await classifyScene(frames);
+    if (ranked.length) {
+      renderResult('scene', 'scene', ranked);
+      setSceneStatus('done');
+    } else {
+      setSceneStatus('no confident match');
+    }
+  } catch (e) {
+    setSceneStatus('error — ' + e.message);
+    console.error(e);
+  }
+
+  sceneBtn.classList.remove('busy', 'proc');
+  sceneIcon.textContent = '🖼️'; sceneLbl.textContent = 'scene (mobilenet)';
+  sceneBusy = false;
+}
+
+// ── Wire up ──────────────────────────────────────────────────────────────
+btnJson.addEventListener('click', copyJSON);
+btnShort.addEventListener('click', copyShort);
+btnClaude.addEventListener('click', sendToClaude);
+motionBtn.addEventListener('click', handleMotionTap);
+sceneBtn.addEventListener('click', handleSceneTap);
+</script>
+</body>
+</html>
