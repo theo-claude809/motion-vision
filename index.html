@@ -22,7 +22,7 @@ html { height:100%; }
 body { min-height:100%; overflow-y:auto; background:var(--bg); color:var(--text); font-family:var(--mono); display:flex; flex-direction:column; align-items:center; padding:52px 20px 56px; }
 .eye { font-size:10px; letter-spacing:5px; text-transform:uppercase; color:var(--mute); margin-bottom:44px; }
 
-#motion, #scene {
+#motion, #scene, #regions {
   margin-top:14px; padding:10px 22px; border-radius:20px;
   border:1.5px solid var(--bord); background:var(--card); color:var(--mute);
   display:flex; align-items:center; gap:8px;
@@ -31,11 +31,15 @@ body { min-height:100%; overflow-y:auto; background:var(--bg); color:var(--text)
   font-family:var(--mono); font-size:12px; letter-spacing:.4px;
   transition:border-color .15s, background .15s, transform .08s;
 }
-#motion:active, #scene:active { transform:scale(.96); }
-#motion.busy, #scene.busy     { cursor:default; opacity:.55; }
-#motion.proc, #scene.proc     { border-color:var(--green); background:#0b110d; }
-#motion-icon, #scene-icon     { font-size:16px; line-height:1; pointer-events:none; }
-#motion-status, #scene-status { margin-top:10px; font-size:11px; color:var(--mute); letter-spacing:.4px; min-height:14px; text-align:center; }
+#motion:active, #scene:active, #regions:active { transform:scale(.96); }
+#motion.busy, #scene.busy, #regions.busy     { cursor:default; opacity:.55; }
+#motion.proc, #scene.proc, #regions.proc     { border-color:var(--green); background:#0b110d; }
+#motion-icon, #scene-icon, #regions-icon     { font-size:16px; line-height:1; pointer-events:none; }
+#motion-status, #scene-status, #regions-status { margin-top:10px; font-size:11px; color:var(--mute); letter-spacing:.4px; min-height:14px; text-align:center; }
+#region-crops { display:flex; flex-wrap:wrap; gap:10px; justify-content:center; margin-top:10px; }
+.crop-item { display:flex; flex-direction:column; align-items:center; }
+.crop-item canvas { border:1px solid var(--bord); border-radius:4px; image-rendering:pixelated; width:72px; height:auto; }
+.crop-label { font-size:9.5px; color:var(--mute); text-align:center; margin-top:3px; max-width:76px; line-height:1.3; }
 
 #result    { display:none; width:100%; max-width:380px; border:1px solid var(--bord); border-radius:10px; overflow:hidden; margin-top:32px; }
 #result-pre { padding:18px 18px 14px; font-size:12.5px; line-height:1.85; color:#7a7a90; overflow-x:auto; white-space:pre; }
@@ -71,6 +75,12 @@ body { min-height:100%; overflow-y:auto; background:var(--bg); color:var(--text)
 </div>
 <div id="scene-status"></div>
 
+<div id="regions">
+  <span id="regions-icon">🔲</span><span id="regions-lbl">regions (diff+crop)</span>
+</div>
+<div id="regions-status"></div>
+<div id="region-crops"></div>
+
 <div id="result">
   <pre id="result-pre"></pre>
   <div id="result-btns">
@@ -89,6 +99,7 @@ const btnShort  = document.getElementById('btn-short');
 const btnClaude = document.getElementById('btn-claude');
 const camEl    = document.getElementById('cam');
 const stageEl  = document.getElementById('stage');
+const cropsEl  = document.getElementById('region-crops');
 
 // Name of the iOS Shortcut this launches — mirrors the "Audio dump Claude"
 // pattern from the audio page. Point this at a real Shortcut (new or reused)
@@ -116,7 +127,11 @@ function loadScript(src) {
 // of ImageData, all FRAME_SIZE x FRAME_SIZE RGBA.
 const FRAME_SIZE = 224; // matches MobileNet's expected input; motion tap downsamples further internally
 
-async function recordVideo(durationMs, frameIntervalMs, labelEl = null) {
+// frameSize is parameterized (default FRAME_SIZE) so the regions tap below can
+// capture at a higher resolution than the plain motion/scene taps — cropping a
+// small region out of a 224px frame leaves very few real pixels for MobileNet
+// to work with, so regions capture at REGION_CAPTURE_SIZE instead.
+async function recordVideo(durationMs, frameIntervalMs, labelEl = null, frameSize = FRAME_SIZE) {
   const stream = await navigator.mediaDevices.getUserMedia({
     video: { facingMode: { ideal: 'environment' }, width: { ideal: 480 }, height: { ideal: 480 } },
     audio: false
@@ -128,14 +143,14 @@ async function recordVideo(durationMs, frameIntervalMs, labelEl = null) {
     await new Promise(r => { camEl.onloadedmetadata = r; });
   }
 
-  stageEl.width = FRAME_SIZE; stageEl.height = FRAME_SIZE;
+  stageEl.width = frameSize; stageEl.height = frameSize;
   const ctx = stageEl.getContext('2d', { willReadFrequently: true });
 
   const frames = [];
   const end = Date.now() + durationMs;
   while (Date.now() < end) {
-    ctx.drawImage(camEl, 0, 0, FRAME_SIZE, FRAME_SIZE);
-    frames.push(ctx.getImageData(0, 0, FRAME_SIZE, FRAME_SIZE));
+    ctx.drawImage(camEl, 0, 0, frameSize, frameSize);
+    frames.push(ctx.getImageData(0, 0, frameSize, frameSize));
     if (labelEl) labelEl.textContent = Math.max(0, (end - Date.now()) / 1000).toFixed(1) + 's';
     await new Promise(r => setTimeout(r, frameIntervalMs));
   }
@@ -165,7 +180,19 @@ function renderResult(kind, key, ranked) {
   resultEl.style.display = 'block';
 }
 
-const KIND_ICON = { motion: '🌀', scene: '🖼️' };
+const KIND_ICON = { motion: '🌀', scene: '🖼️', regions: '🔲' };
+
+// Regions produces one label-list *per detected box* rather than one flat
+// list, so the copy/share helpers below branch on lastOut.kind to build a
+// single flattened summary line (top label per region) for the short/claude
+// forms, while copyJSON keeps the full per-region breakdown.
+function regionsShortBody(regions) {
+  if (!regions.length) return 'no confident signal';
+  return regions.map((r, i) => {
+    const top = r.labels[0];
+    return top ? `#${i+1} ${top.label} (${Math.round(top.score * 100)}%)` : `#${i+1} unlabeled`;
+  }).join(' · ');
+}
 
 // ── Copy ─────────────────────────────────────────────────────────────────
 function doCopy(text, btn, label) {
@@ -175,15 +202,23 @@ function doCopy(text, btn, label) {
 }
 function copyJSON() {
   if (!lastOut) return;
-  const obj = { ts: lastOut.ts, [lastOut.key]: lastOut.ranked.map(d => ({ label: d.label, conf: Math.round(d.score * 100) })) };
+  let obj;
+  if (lastOut.kind === 'regions') {
+    obj = { ts: lastOut.ts, regions: lastOut.ranked.map(r => ({
+      box: r.box,
+      labels: r.labels.map(d => ({ label: d.label, conf: Math.round(d.score * 100) }))
+    })) };
+  } else {
+    obj = { ts: lastOut.ts, [lastOut.key]: lastOut.ranked.map(d => ({ label: d.label, conf: Math.round(d.score * 100) })) };
+  }
   doCopy(JSON.stringify(obj, null, 2), btnJson, 'json');
 }
 function copyShort() {
   if (!lastOut) return;
   const icon = KIND_ICON[lastOut.kind] || '🎥';
-  const body = lastOut.ranked.length
-    ? lastOut.ranked.map(d => `${d.label} (${Math.round(d.score * 100)}%)`).join(' · ')
-    : 'no confident signal';
+  const body = lastOut.kind === 'regions'
+    ? regionsShortBody(lastOut.ranked)
+    : (lastOut.ranked.length ? lastOut.ranked.map(d => `${d.label} (${Math.round(d.score * 100)}%)`).join(' · ') : 'no confident signal');
   doCopy(`${icon} ${lastOut.ts} | ${body}`, btnShort, 'short');
 }
 
@@ -193,9 +228,9 @@ function copyShort() {
 function sendToClaude() {
   if (!lastOut) return;
   const icon = KIND_ICON[lastOut.kind] || '🎥';
-  const body = lastOut.ranked.length
-    ? lastOut.ranked.map(d => `${d.label} (${Math.round(d.score * 100)}%)`).join(' · ')
-    : 'no confident signal';
+  const body = lastOut.kind === 'regions'
+    ? regionsShortBody(lastOut.ranked)
+    : (lastOut.ranked.length ? lastOut.ranked.map(d => `${d.label} (${Math.round(d.score * 100)}%)`).join(' · ') : 'no confident signal');
   const text = `${icon} ${lastOut.ts} | ${body}`;
 
   navigator.clipboard.writeText(text)
@@ -413,12 +448,251 @@ async function handleSceneTap() {
   sceneBusy = false;
 }
 
+// ── Regions tap (diff → connected-component blobs → per-blob crop+classify) ──
+// The motion tap tells you *where* something changed but can't name it; the
+// scene tap can name things but classifies the whole frame regardless of
+// motion, so it's dominated by whatever fills most of the background. This
+// tap is the actual fix: find each distinct region that changed, crop just
+// that region out of a real frame, and classify each crop on its own. Boxes
+// are found by connected-component grouping on the diff grid rather than
+// merged into a single bounding box, so two unrelated moving things (e.g. a
+// bird in one corner and a cat in another) get classified independently
+// instead of diluting one shared crop.
+const REGION_MS           = 4000;
+const REGION_FRAME_MS     = 150;  // same cadence as motion tap — need consecutive frames for diffing
+const REGION_CAPTURE_SIZE = 320;  // higher than FRAME_SIZE (224) so crops still have real pixels to work with
+const REGION_DIFF_SIZE    = 128;  // frames are downsampled to this size before diffing, for speed
+const REGION_GRID         = 8;    // 8x8 = 64 cells on the diff frame — finer than motion's 4x4 so separate blobs don't merge
+const REGION_SCALE        = 6;    // same normalization guess as the motion tap
+const REGION_MIN_SCORE    = 0.05; // per-cell threshold to count as "hot" — untested against real footage, tune after real taps
+const REGION_PAD          = 0.3;  // fraction of box width/height added as padding on each side before cropping
+const REGION_MAX_BOXES    = 4;    // cap on how many blobs get classified per capture, to bound inference cost
+const REGION_MIN_CONF     = 0.15; // per-crop label confidence floor, same as scene tap
+
+const regionsBtn    = document.getElementById('regions');
+const regionsIcon   = document.getElementById('regions-icon');
+const regionsLbl    = document.getElementById('regions-lbl');
+const regionsStatus = document.getElementById('regions-status');
+const setRegionsStatus = s => { regionsStatus.textContent = s; };
+let regionsBusy = false;
+
+function downsampleImageData(imgData, srcSize, dstSize) {
+  const src = document.createElement('canvas');
+  src.width = srcSize; src.height = srcSize;
+  src.getContext('2d').putImageData(imgData, 0, 0);
+  const dst = document.createElement('canvas');
+  dst.width = dstSize; dst.height = dstSize;
+  const dctx = dst.getContext('2d');
+  dctx.drawImage(src, 0, 0, dstSize, dstSize);
+  return dctx.getImageData(0, 0, dstSize, dstSize);
+}
+
+function frameToCanvas(imgData, size) {
+  const c = document.createElement('canvas');
+  c.width = size; c.height = size;
+  c.getContext('2d').putImageData(imgData, 0, 0);
+  return c;
+}
+
+// Returns per-pair grids (so we can later find which frame-pair peaked inside
+// a given blob) plus a totals grid averaged across pairs for thresholding.
+function regionGridDiffs(diffFrames) {
+  const cellPx = REGION_DIFF_SIZE / REGION_GRID;
+  const cells = REGION_GRID * REGION_GRID;
+  const perPairGrids = [];
+  const totals = new Float32Array(cells);
+
+  for (let f = 1; f < diffFrames.length; f++) {
+    const a = diffFrames[f - 1].data, b = diffFrames[f].data;
+    const grid = new Float32Array(cells);
+    for (let gy = 0; gy < REGION_GRID; gy++) {
+      const y0 = Math.floor(gy * cellPx), y1 = Math.floor((gy + 1) * cellPx);
+      for (let gx = 0; gx < REGION_GRID; gx++) {
+        const x0 = Math.floor(gx * cellPx), x1 = Math.floor((gx + 1) * cellPx);
+        let sum = 0, n = 0;
+        for (let y = y0; y < y1; y++) {
+          for (let x = x0; x < x1; x++) {
+            const i = (y * REGION_DIFF_SIZE + x) * 4;
+            sum += Math.abs(a[i] - b[i]) + Math.abs(a[i+1] - b[i+1]) + Math.abs(a[i+2] - b[i+2]);
+            n++;
+          }
+        }
+        const score = Math.min(1, (n ? sum / n : 0) / (255 * 3) * REGION_SCALE);
+        grid[gy * REGION_GRID + gx] = score;
+        totals[gy * REGION_GRID + gx] += score;
+      }
+    }
+    perPairGrids.push(grid);
+  }
+  return { perPairGrids, totals, pairCount: perPairGrids.length };
+}
+
+// 4-connected flood fill over the "hot" boolean grid — groups adjacent hot
+// cells into separate blobs instead of one merged box.
+function findBlobs(hot, gridSize) {
+  const visited = new Uint8Array(gridSize * gridSize);
+  const idx = (x, y) => y * gridSize + x;
+  const blobs = [];
+
+  for (let y = 0; y < gridSize; y++) {
+    for (let x = 0; x < gridSize; x++) {
+      const i = idx(x, y);
+      if (!hot[i] || visited[i]) continue;
+
+      const cells = [];
+      const stack = [[x, y]];
+      visited[i] = 1;
+      while (stack.length) {
+        const [cx, cy] = stack.pop();
+        cells.push([cx, cy]);
+        for (const [nx, ny] of [[cx-1,cy],[cx+1,cy],[cx,cy-1],[cx,cy+1]]) {
+          if (nx < 0 || ny < 0 || nx >= gridSize || ny >= gridSize) continue;
+          const ni = idx(nx, ny);
+          if (hot[ni] && !visited[ni]) { visited[ni] = 1; stack.push([nx, ny]); }
+        }
+      }
+      blobs.push(cells);
+    }
+  }
+  return blobs;
+}
+
+async function detectRegions(frames) {
+  // Diff at a smaller, fixed downsample size regardless of capture resolution —
+  // keeps the diff cost constant even though crops come from the full-res frames.
+  const diffFrames = frames.map(f => downsampleImageData(f, REGION_CAPTURE_SIZE, REGION_DIFF_SIZE));
+  const { perPairGrids, totals, pairCount } = regionGridDiffs(diffFrames);
+  if (!pairCount) return [];
+
+  const cells = REGION_GRID * REGION_GRID;
+  const hot = new Uint8Array(cells);
+  for (let i = 0; i < cells; i++) hot[i] = (totals[i] / pairCount) >= REGION_MIN_SCORE ? 1 : 0;
+
+  const blobs = findBlobs(hot, REGION_GRID);
+  if (!blobs.length) return [];
+
+  const cellPxCapture = REGION_CAPTURE_SIZE / REGION_GRID;
+  const scored = blobs.map(cells => {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity, sum = 0;
+    for (const [cx, cy] of cells) {
+      minX = Math.min(minX, cx); maxX = Math.max(maxX, cx);
+      minY = Math.min(minY, cy); maxY = Math.max(maxY, cy);
+      sum += totals[cy * REGION_GRID + cx];
+    }
+    // Find which frame-pair contributed most of this blob's motion, so the
+    // crop comes from the frame right after the peak of that specific event
+    // rather than an arbitrary frame from the whole clip.
+    let bestPair = 0, bestPairSum = -1;
+    for (let p = 0; p < perPairGrids.length; p++) {
+      let pairSum = 0;
+      for (const [cx, cy] of cells) pairSum += perPairGrids[p][cy * REGION_GRID + cx];
+      if (pairSum > bestPairSum) { bestPairSum = pairSum; bestPair = p; }
+    }
+    const cropFrameIdx = bestPair + 1; // later frame of the peak pair
+
+    let x0 = minX * cellPxCapture, y0 = minY * cellPxCapture;
+    let x1 = (maxX + 1) * cellPxCapture, y1 = (maxY + 1) * cellPxCapture;
+    const padX = (x1 - x0) * REGION_PAD, padY = (y1 - y0) * REGION_PAD;
+    x0 = Math.max(0, x0 - padX); y0 = Math.max(0, y0 - padY);
+    x1 = Math.min(REGION_CAPTURE_SIZE, x1 + padX); y1 = Math.min(REGION_CAPTURE_SIZE, y1 + padY);
+
+    return { score: sum / cells.length, cropFrameIdx, box: { x: Math.round(x0), y: Math.round(y0), w: Math.round(x1 - x0), h: Math.round(y1 - y0) } };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, REGION_MAX_BOXES);
+}
+
+async function classifyCrop(frameCanvas, box) {
+  const crop = document.createElement('canvas');
+  crop.width = box.w; crop.height = box.h;
+  crop.getContext('2d').drawImage(frameCanvas, box.x, box.y, box.w, box.h, 0, 0, box.w, box.h);
+  const preds = await sceneModel.classify(crop, 3);
+  const labels = preds
+    .map(p => ({ label: p.className, score: p.probability }))
+    .filter(d => d.score >= REGION_MIN_CONF)
+    .sort((a, b) => b.score - a.score);
+  return { crop, labels };
+}
+
+function renderRegionsResult(results) {
+  const ts = hhmm();
+  lastOut = { ts, ranked: results.map(r => ({ box: r.box, labels: r.labels })), kind: 'regions', key: 'regions' };
+
+  cropsEl.innerHTML = '';
+  results.forEach((r, i) => {
+    const item = document.createElement('div');
+    item.className = 'crop-item';
+    r.crop.title = `box ${i+1}`;
+    const label = document.createElement('div');
+    label.className = 'crop-label';
+    label.textContent = `#${i+1} ` + (r.labels[0] ? `${r.labels[0].label} ${Math.round(r.labels[0].score*100)}%` : 'unlabeled');
+    item.appendChild(r.crop);
+    item.appendChild(label);
+    cropsEl.appendChild(item);
+  });
+
+  const lines = ['<span class="p">{</span>', `  <span class="k">"ts"</span><span class="p">:</span> <span class="s">"${ts}"</span><span class="p">,</span>`, `  <span class="k">"regions"</span><span class="p">: [</span>`];
+  results.forEach((r, i) => {
+    const comma = i < results.length - 1 ? '<span class="p">,</span>' : '';
+    const labelStr = r.labels.length
+      ? r.labels.map(d => `<span class="p">{</span> <span class="k">"label"</span><span class="p">:</span> <span class="s">"${enc(d.label)}"</span><span class="p">,</span> <span class="k">"conf"</span><span class="p">:</span> <span class="n">${Math.round(d.score*100)}</span> <span class="p">}</span>`).join('<span class="p">, </span>')
+      : '<span class="p">/* unlabeled */</span>';
+    lines.push(`    <span class="p">{ "box${i+1}": [</span>${labelStr}<span class="p">] }</span>${comma}`);
+  });
+  lines.push('  <span class="p">]</span>', '<span class="p">}</span>');
+  resPre.innerHTML = lines.join('\n');
+  resultEl.style.display = 'block';
+}
+
+async function handleRegionsTap() {
+  if (regionsBusy) return;
+  regionsBusy = true;
+  regionsBtn.classList.add('busy');
+  resultEl.style.display = 'none';
+  cropsEl.innerHTML = '';
+
+  try {
+    await ensureSceneModel();
+    regionsBtn.classList.add('proc');
+    regionsIcon.textContent = '⏺'; regionsLbl.textContent = 'watching…';
+    setRegionsStatus(`sampling ${REGION_MS/1000}s @ ${REGION_CAPTURE_SIZE}px…`);
+
+    const frames = await recordVideo(REGION_MS, REGION_FRAME_MS, regionsLbl, REGION_CAPTURE_SIZE);
+    regionsIcon.textContent = '⚙️'; regionsLbl.textContent = 'finding regions…';
+    setRegionsStatus('diffing + grouping blobs…');
+
+    const boxes = await detectRegions(frames);
+    if (!boxes.length) {
+      setRegionsStatus('no motion above threshold');
+    } else {
+      setRegionsStatus(`classifying ${boxes.length} region${boxes.length > 1 ? 's' : ''}…`);
+      const results = [];
+      for (const b of boxes) {
+        const frameCanvas = frameToCanvas(frames[b.cropFrameIdx], REGION_CAPTURE_SIZE);
+        const { crop, labels } = await classifyCrop(frameCanvas, b.box);
+        results.push({ box: b.box, labels, crop });
+      }
+      renderRegionsResult(results);
+      setRegionsStatus('done');
+    }
+  } catch (e) {
+    setRegionsStatus('error — ' + e.message);
+    console.error(e);
+  }
+
+  regionsBtn.classList.remove('busy', 'proc');
+  regionsIcon.textContent = '🔲'; regionsLbl.textContent = 'regions (diff+crop)';
+  regionsBusy = false;
+}
+
 // ── Wire up ──────────────────────────────────────────────────────────────
 btnJson.addEventListener('click', copyJSON);
 btnShort.addEventListener('click', copyShort);
 btnClaude.addEventListener('click', sendToClaude);
 motionBtn.addEventListener('click', handleMotionTap);
 sceneBtn.addEventListener('click', handleSceneTap);
+regionsBtn.addEventListener('click', handleRegionsTap);
 </script>
 </body>
 </html>
