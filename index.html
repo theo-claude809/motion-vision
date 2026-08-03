@@ -464,7 +464,10 @@ const REGION_CAPTURE_SIZE = 320;  // higher than FRAME_SIZE (224) so crops still
 const REGION_DIFF_SIZE    = 128;  // frames are downsampled to this size before diffing, for speed
 const REGION_GRID         = 8;    // 8x8 = 64 cells on the diff frame — finer than motion's 4x4 so separate blobs don't merge
 const REGION_SCALE        = 6;    // same normalization guess as the motion tap
-const REGION_MIN_SCORE    = 0.05; // per-cell threshold to count as "hot" — untested against real footage, tune after real taps
+const REGION_ABS_FLOOR    = 0.02; // absolute floor below which a cell never counts as hot, regardless of relative outlier-ness
+const REGION_REL_K        = 2.0;  // a cell counts as hot if it exceeds median + K * MAD of that frame's own cell scores
+const REGION_MAD_EPS      = 0.01; // if MAD is below this (near-uniform frame), fall back to the absolute floor alone
+const REGION_MAX_BLOB_FRAC = 0.5; // blobs covering more than this fraction of the grid are treated as diffuse/global motion (rain, camera shake, a passing scene) and dropped rather than cropped
 const REGION_PAD          = 0.3;  // fraction of box width/height added as padding on each side before cropping
 const REGION_MAX_BOXES    = 4;    // cap on how many blobs get classified per capture, to bound inference cost
 const REGION_MIN_CONF     = 0.15; // per-crop label confidence floor, same as scene tap
@@ -557,19 +560,50 @@ function findBlobs(hot, gridSize) {
   return blobs;
 }
 
+function median(arr) {
+  const s = [...arr].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+// Detects regions that stand out against their own frame rather than against a
+// fixed number. A frame-wide event (rain, camera shake, a scrolling background
+// out a train window) raises every cell's score roughly together, so the median
+// rises too and nothing looks like an outlier — correctly yielding no boxes.
+// A real localized subject raises only a few cells far above the rest, which
+// this flags as outliers regardless of how "loud" the overall frame is.
 async function detectRegions(frames) {
   // Diff at a smaller, fixed downsample size regardless of capture resolution —
   // keeps the diff cost constant even though crops come from the full-res frames.
   const diffFrames = frames.map(f => downsampleImageData(f, REGION_CAPTURE_SIZE, REGION_DIFF_SIZE));
   const { perPairGrids, totals, pairCount } = regionGridDiffs(diffFrames);
-  if (!pairCount) return [];
+  if (!pairCount) return { boxes: [], diffuse: false };
 
   const cells = REGION_GRID * REGION_GRID;
-  const hot = new Uint8Array(cells);
-  for (let i = 0; i < cells; i++) hot[i] = (totals[i] / pairCount) >= REGION_MIN_SCORE ? 1 : 0;
+  const avg = new Float32Array(cells);
+  for (let i = 0; i < cells; i++) avg[i] = totals[i] / pairCount;
 
-  const blobs = findBlobs(hot, REGION_GRID);
-  if (!blobs.length) return [];
+  const med = median(avg);
+  const madVal = median(Array.from(avg, v => Math.abs(v - med)));
+  // Near-uniform frame (rain everywhere, shake, scrolling background): MAD
+  // collapses toward zero because every cell moved by a similar amount, so
+  // relative outlier detection has nothing to key off. Fall back to the
+  // absolute floor alone rather than dividing by ~0 and calling everything hot.
+  const threshold = madVal < REGION_MAD_EPS ? Infinity : med + REGION_REL_K * madVal;
+
+  const hot = new Uint8Array(cells);
+  for (let i = 0; i < cells; i++) hot[i] = (avg[i] >= REGION_ABS_FLOOR && avg[i] > threshold) ? 1 : 0;
+
+  let blobs = findBlobs(hot, REGION_GRID);
+  if (!blobs.length) return { boxes: [], diffuse: false };
+
+  // A blob spanning most of the grid isn't a distinct subject — it's the whole
+  // frame changing at once. Drop it rather than crop-and-classify a near-full
+  // frame, which is exactly the failure mode this feature exists to avoid.
+  const maxBlobCells = cells * REGION_MAX_BLOB_FRAC;
+  const hadOversized = blobs.some(b => b.length > maxBlobCells);
+  blobs = blobs.filter(b => b.length <= maxBlobCells);
+  if (!blobs.length) return { boxes: [], diffuse: hadOversized };
 
   const cellPxCapture = REGION_CAPTURE_SIZE / REGION_GRID;
   const scored = blobs.map(cells => {
@@ -600,7 +634,7 @@ async function detectRegions(frames) {
   });
 
   scored.sort((a, b) => b.score - a.score);
-  return scored.slice(0, REGION_MAX_BOXES);
+  return { boxes: scored.slice(0, REGION_MAX_BOXES), diffuse: hadOversized };
 }
 
 async function classifyCrop(frameCanvas, box) {
@@ -662,9 +696,9 @@ async function handleRegionsTap() {
     regionsIcon.textContent = '⚙️'; regionsLbl.textContent = 'finding regions…';
     setRegionsStatus('diffing + grouping blobs…');
 
-    const boxes = await detectRegions(frames);
+    const { boxes, diffuse } = await detectRegions(frames);
     if (!boxes.length) {
-      setRegionsStatus('no motion above threshold');
+      setRegionsStatus(diffuse ? 'diffuse motion — no distinct region (rain/shake/scrolling?)' : 'no motion above threshold');
     } else {
       setRegionsStatus(`classifying ${boxes.length} region${boxes.length > 1 ? 's' : ''}…`);
       const results = [];
